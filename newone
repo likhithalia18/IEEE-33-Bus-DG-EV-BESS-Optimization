@@ -1,0 +1,2617 @@
+from __future__ import annotations
+
+import argparse
+import copy
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+import pandapower as pp
+import pandapower.networks as pn
+
+from scipy.stats import friedmanchisquare, wilcoxon
+
+
+# =============================================================================
+# 1. GLOBAL CONFIGURATION
+# =============================================================================
+
+V_MIN = 0.95
+V_MAX = 1.05
+
+# Original research seeds
+SEEDS = [7, 17, 27, 37, 47]
+
+# Comparative benchmark trials
+BENCHMARK_TRIALS = 25
+
+# Selected network: "33" or "69"
+NETWORK_CASE = "33"
+
+# Modified IEEE 33-bus feeder
+COMMERCIAL_FEEDER_BUS = 17
+COMMERCIAL_FEEDER_P_MW = 0.20
+COMMERCIAL_FEEDER_Q_MVAR = 0.08
+THERMAL_RATING_FACTOR = 0.90
+
+# EV, PV and BESS reference ratings
+EVCS_P_MW = 0.30
+EVCS_Q_MVAR = 0.05
+PV_P_MW = 0.50
+BESS_DISCHARGE_MW = 0.20
+BESS_Q_MVAR = 0.00
+
+# Reference buses (zero-based)
+PV_BUS = 17
+EV_BUS = 24
+BESS_BUS = 29
+
+# BESS parameters
+DT_H = 1.0
+
+SOC_MIN = 0.20
+SOC_MAX = 0.90
+SOC_INITIAL = 0.50
+
+ETA_CH = 0.95
+ETA_DIS = 0.95
+
+# Economic parameters
+PV_COST_PER_MW = 650_000.0
+BESS_POWER_COST_PER_MW = 300_000.0
+BESS_ENERGY_COST_PER_MWH = 180_000.0
+
+ANNUAL_OM_FRACTION = 0.02
+DISCOUNT_RATE = 0.08
+PROJECT_LIFETIME_YEARS = 20
+
+# Decision vector:
+# 0: PV bus
+# 1: EV bus
+# 2: BESS bus
+# 3: PV MW
+# 4: BESS MW
+# 5: BESS MWh
+# 6: PV reactive droop bias
+# 7: BESS reactive droop bias
+# 8-31: 24 hourly BESS active power setpoints
+
+DIM = 32
+
+LOW = np.array(
+    [1, 1, 1, 0.05, 0.05, 0.10, -1.0, -1.0]
+    + [-0.50] * 24,
+    dtype=float,
+)
+
+HIGH = np.array(
+    [32, 32, 32, 0.80, 0.50, 2.00, 1.0, 1.0]
+    + [0.50] * 24,
+    dtype=float,
+)
+
+EV_MODES = (
+    "uncoordinated",
+    "coordinated",
+    "v2g",
+)
+
+
+def get_out_dir(custom_dir: Path | None = None) -> Path:
+    if custom_dir is not None:
+        out = Path(custom_dir).resolve()
+    else:
+        out = Path(__file__).resolve().parent / "results"
+
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+# =============================================================================
+# 2. NETWORK BUILDER
+# =============================================================================
+
+def _build_base_network() -> pp.pandapowerNet:
+    """Build the selected IEEE network."""
+
+    if NETWORK_CASE == "33":
+
+        net = pn.case33bw()
+
+        if len(net.bus) != 33:
+            raise RuntimeError(
+                "Expected exactly 33 buses."
+            )
+
+        pp.create_load(
+            net,
+            bus=COMMERCIAL_FEEDER_BUS,
+            p_mw=COMMERCIAL_FEEDER_P_MW,
+            q_mvar=COMMERCIAL_FEEDER_Q_MVAR,
+            name="Added commercial EV corridor feeder",
+        )
+
+        if "max_i_ka" in net.line.columns:
+
+            rated = (
+                net.line["max_i_ka"].notna()
+                & (net.line["max_i_ka"] > 0)
+            )
+
+            net.line.loc[rated, "max_i_ka"] *= (
+                THERMAL_RATING_FACTOR
+            )
+
+    elif NETWORK_CASE == "69":
+
+        if not hasattr(pn, "case69"):
+            raise RuntimeError(
+                "The installed pandapower version does not provide "
+                "case69(). A validated IEEE 69-bus network dataset "
+                "is required for this option."
+            )
+
+        net = pn.case69()
+
+        if len(net.bus) != 69:
+            raise RuntimeError(
+                "Expected exactly 69 buses."
+            )
+
+        if "max_i_ka" in net.line.columns:
+
+            rated = (
+                net.line["max_i_ka"].notna()
+                & (net.line["max_i_ka"] > 0)
+            )
+
+            net.line.loc[rated, "max_i_ka"] *= (
+                THERMAL_RATING_FACTOR
+            )
+
+    else:
+        raise ValueError(
+            "NETWORK_CASE must be either '33' or '69'."
+        )
+
+    return net
+
+
+@lru_cache(maxsize=1)
+def _cached_base_network() -> pp.pandapowerNet:
+    return _build_base_network()
+
+
+def make_network() -> pp.pandapowerNet:
+    return copy.deepcopy(_cached_base_network())
+
+
+def get_bus_count() -> int:
+    return len(_cached_base_network().bus)
+
+
+# =============================================================================
+# 3. AC POWER FLOW
+# =============================================================================
+
+def run_loadflow(net: pp.pandapowerNet) -> pp.pandapowerNet:
+
+    pp.runpp(
+        net,
+        algorithm="nr",
+        init="auto",
+        calculate_voltage_angles=True,
+        enforce_q_lims=True,
+        max_iteration=30,
+        tolerance_mva=1e-8,
+    )
+
+    if not net.converged:
+        raise RuntimeError(
+            "AC Newton-Raphson load flow did not converge."
+        )
+
+    return net
+
+
+def scale_loads(
+    net: pp.pandapowerNet,
+    factor: float,
+) -> None:
+
+    net.load.loc[:, "p_mw"] *= factor
+    net.load.loc[:, "q_mvar"] *= factor
+
+
+def total_active_loss_mw(
+    net: pp.pandapowerNet,
+) -> float:
+
+    line_loss = (
+        float(net.res_line.pl_mw.sum())
+        if len(net.res_line)
+        else 0.0
+    )
+
+    trafo_loss = (
+        float(net.res_trafo.pl_mw.sum())
+        if len(net.res_trafo)
+        else 0.0
+    )
+
+    return line_loss + trafo_loss
+
+
+def voltage_deviation(
+    net: pp.pandapowerNet,
+) -> float:
+
+    v = net.res_bus.vm_pu.to_numpy()
+
+    return float(
+        np.sum((v - 1.0) ** 2)
+    )
+
+
+def voltage_stability_index(
+    net: pp.pandapowerNet,
+) -> float:
+    """Calculate minimum receiving-end line VSI."""
+
+    if len(net.line) == 0:
+        return float("nan")
+
+    base_mva = float(net.sn_mva)
+
+    values = []
+
+    for idx, line in net.line.iterrows():
+
+        if not bool(line.in_service):
+            continue
+
+        fb = int(line.from_bus)
+
+        v_send = float(
+            net.res_bus.at[fb, "vm_pu"]
+        )
+
+        r_ohm = (
+            float(line.r_ohm_per_km)
+            * float(line.length_km)
+        )
+
+        x_ohm = (
+            float(line.x_ohm_per_km)
+            * float(line.length_km)
+        )
+
+        vn_kv = float(
+            net.bus.at[fb, "vn_kv"]
+        )
+
+        z_base = (vn_kv ** 2) / base_mva
+
+        r_pu = r_ohm / z_base
+        x_pu = x_ohm / z_base
+
+        p_pu = (
+            -float(net.res_line.at[idx, "p_to_mw"])
+            / base_mva
+        )
+
+        q_pu = (
+            -float(net.res_line.at[idx, "q_to_mvar"])
+            / base_mva
+        )
+
+        vsi = (
+            v_send ** 4
+            - 4.0 * (p_pu * x_pu - q_pu * r_pu) ** 2
+            - 4.0
+            * (p_pu * r_pu + q_pu * x_pu)
+            * (v_send ** 2)
+        )
+
+        values.append(vsi)
+
+    if not values:
+        return float("nan")
+
+    return float(min(values))
+
+
+def result_summary(
+    net: pp.pandapowerNet,
+    case_name: str,
+) -> dict:
+
+    v = net.res_bus.vm_pu
+
+    min_idx = int(v.idxmin())
+    max_idx = int(v.idxmax())
+
+    return {
+        "case": case_name,
+        "min_voltage_pu": float(v.min()),
+        "min_voltage_bus": min_idx + 1,
+        "max_voltage_pu": float(v.max()),
+        "max_voltage_bus": max_idx + 1,
+        "active_losses_mw": total_active_loss_mw(net),
+        "voltage_deviation_pu2": voltage_deviation(net),
+        "minimum_vsi": voltage_stability_index(net),
+        "converged": bool(net.converged),
+    }
+
+
+# =============================================================================
+# 4. STOCHASTIC EV MODEL
+# =============================================================================
+
+def ev_profile(
+    seed: int,
+    mode: str = "coordinated",
+) -> np.ndarray:
+
+    if mode not in EV_MODES:
+        raise ValueError(
+            f"Unknown EV charging mode: {mode}"
+        )
+
+    rng = np.random.default_rng(seed)
+
+    n_ev = 60
+
+    arrivals = np.clip(
+        np.rint(
+            rng.normal(17.5, 3.0, n_ev)
+        ).astype(int),
+        0,
+        22,
+    )
+
+    stays = rng.integers(2, 8, n_ev)
+
+    departures = np.minimum(
+        24,
+        arrivals + stays,
+    )
+
+    capacities = rng.uniform(
+        35.0,
+        85.0,
+        n_ev,
+    )
+
+    initial_soc = rng.uniform(
+        0.15,
+        0.75,
+        n_ev,
+    )
+
+    charger_kw = np.where(
+        rng.random(n_ev) < 0.25,
+        50.0,
+        7.0,
+    )
+
+    port_count = np.zeros(24, dtype=int)
+
+    ev_mw = np.zeros(24)
+
+    tariff = np.array(
+        [0.075] * 6
+        + [0.105] * 4
+        + [0.095] * 6
+        + [0.18] * 5
+        + [0.11] * 3
+    )
+
+    solar_credit = np.maximum(
+        0.0,
+        np.sin(
+            np.pi * (np.arange(24) - 6) / 12
+        ),
+    )
+
+    for i in range(n_ev):
+
+        arrival = int(arrivals[i])
+        departure = int(departures[i])
+
+        pmax = min(
+            float(charger_kw[i]) / 1000.0,
+            0.05,
+        )
+
+        required_mwh = max(
+            0.0,
+            (0.80 - initial_soc[i])
+            * capacities[i] / 1000.0,
+        )
+
+        available = list(
+            range(arrival, departure)
+        )
+
+        if not available:
+            continue
+
+        if mode == "uncoordinated":
+
+            order = available
+
+        else:
+
+            order = sorted(
+                available,
+                key=lambda h: (
+                    tariff[h]
+                    - 0.035 * solar_credit[h],
+                    h,
+                ),
+            )
+
+        discharged = 0.0
+        discharge_hours = set()
+
+        if mode == "v2g" and initial_soc[i] > 0.40:
+
+            discharge_budget = min(
+                (initial_soc[i] - 0.20)
+                * capacities[i] / 1000.0
+                * ETA_DIS,
+                0.012,
+            )
+
+            peak_hours = sorted(
+                available,
+                key=lambda h: (-tariff[h], h),
+            )
+
+            for h in peak_hours:
+
+                if discharge_budget <= 1e-10:
+                    break
+
+                if port_count[h] >= 30:
+                    continue
+
+                if abs(ev_mw[h]) >= 0.30 - 1e-12:
+                    continue
+
+                power = min(
+                    pmax,
+                    discharge_budget,
+                    0.30 - abs(ev_mw[h]),
+                )
+
+                ev_mw[h] -= power
+
+                discharged += power
+                discharge_budget -= power
+
+                port_count[h] += 1
+                discharge_hours.add(h)
+
+        remaining = (
+            required_mwh / ETA_CH
+            + discharged / (ETA_DIS * ETA_CH)
+        )
+
+        for h in order:
+
+            if remaining <= 1e-10:
+                break
+
+            if port_count[h] >= 30:
+                continue
+
+            if h in discharge_hours:
+                continue
+
+            if ev_mw[h] < -1e-12:
+                continue
+
+            power = min(
+                pmax,
+                remaining,
+                max(0.0, 0.30 - ev_mw[h]),
+            )
+
+            if power <= 1e-12:
+                continue
+
+            ev_mw[h] += power
+            remaining -= power
+            port_count[h] += 1
+
+    return ev_mw
+
+
+# =============================================================================
+# 5. STOCHASTIC PV AND LOAD MODELS
+# =============================================================================
+
+def stochastic_profiles(
+    seed: int,
+    ev_mode: str = "coordinated",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+
+    rng = np.random.default_rng(seed)
+
+    hour = np.arange(24)
+
+    pv = np.maximum(
+        0.0,
+        np.sin(
+            np.pi * (hour - 6) / 12
+        ),
+    )
+
+    season_factor = rng.uniform(
+        0.75,
+        1.15,
+    )
+
+    cloud_factor = rng.lognormal(
+        mean=0.0,
+        sigma=0.12,
+        size=24,
+    )
+
+    pv = np.clip(
+        pv * season_factor * cloud_factor,
+        0.0,
+        1.0,
+    )
+
+    daily_load = np.array([
+        0.62, 0.58, 0.55, 0.54,
+        0.56, 0.62, 0.72, 0.82,
+        0.88, 0.90, 0.91, 0.90,
+        0.88, 0.87, 0.88, 0.91,
+        0.96, 1.00, 0.98, 0.94,
+        0.88, 0.80, 0.72, 0.66,
+    ])
+
+    seasonal_factor = rng.uniform(
+        0.90,
+        1.15,
+    )
+
+    load_profile = np.clip(
+        daily_load
+        * seasonal_factor
+        * rng.normal(1.0, 0.025, 24),
+        0.75,
+        1.25,
+    )
+
+    ev = ev_profile(
+        seed + 991,
+        ev_mode,
+    )
+
+    return pv, ev, load_profile
+
+
+# =============================================================================
+# 6. BESS SCHEDULE REPAIR
+# =============================================================================
+
+def repair_schedule(
+    x: np.ndarray,
+    n_bus: int | None = None,
+) -> np.ndarray:
+
+    if n_bus is None:
+        n_bus = get_bus_count()
+
+    lower = LOW.copy()
+    upper = HIGH.copy()
+
+    upper[:3] = n_bus - 1
+
+    z = np.clip(
+        np.asarray(x, dtype=float),
+        lower,
+        upper,
+    ).copy()
+
+    # Distinct non-slack buses
+    used = set()
+
+    for j in range(3):
+
+        b = int(
+            np.clip(
+                np.rint(z[j]),
+                1,
+                n_bus - 1,
+            )
+        )
+
+        if b in used:
+
+            b = next(
+                k for k in range(1, n_bus)
+                if k not in used
+            )
+
+        z[j] = b
+        used.add(b)
+
+    pmax = z[4]
+    energy = z[5]
+
+    p = np.clip(
+        z[8:32],
+        -pmax,
+        pmax,
+    )
+
+    charge_energy = float(
+        np.sum(-p[p < 0])
+        * ETA_CH
+        * DT_H
+    )
+
+    discharge_energy = float(
+        np.sum(p[p > 0])
+        * DT_H
+        / ETA_DIS
+    )
+
+    if (
+        charge_energy <= 1e-12
+        or discharge_energy <= 1e-12
+    ):
+
+        p[:] = 0.0
+
+    elif discharge_energy > charge_energy:
+
+        p[p > 0] *= (
+            charge_energy / discharge_energy
+        )
+
+    else:
+
+        p[p < 0] *= (
+            discharge_energy / charge_energy
+        )
+
+    def soc_path_is_feasible(
+        scale: float,
+    ) -> bool:
+
+        soc_value = SOC_INITIAL
+
+        for power in p * scale:
+
+            if power < 0:
+
+                soc_value += (
+                    (-power)
+                    * ETA_CH
+                    * DT_H
+                    / energy
+                )
+
+            else:
+
+                soc_value -= (
+                    power
+                    * DT_H
+                    / (ETA_DIS * energy)
+                )
+
+            if (
+                soc_value < SOC_MIN - 1e-9
+                or soc_value > SOC_MAX + 1e-9
+            ):
+                return False
+
+        return (
+            abs(soc_value - SOC_INITIAL)
+            <= 1e-7
+        )
+
+    if not soc_path_is_feasible(1.0):
+
+        low_scale = 0.0
+        high_scale = 1.0
+
+        for _ in range(60):
+
+            mid = 0.5 * (
+                low_scale + high_scale
+            )
+
+            if soc_path_is_feasible(mid):
+                low_scale = mid
+            else:
+                high_scale = mid
+
+        p *= low_scale
+
+    z[8:32] = p
+
+    return z
+
+
+# =============================================================================
+# 7. 24-HOUR AC-QSTS OBJECTIVE EVALUATION
+# =============================================================================
+
+def evaluate_scenario_24h(
+    x: np.ndarray,
+    scenario_seed: int,
+    ev_mode: str = "coordinated",
+) -> tuple[np.ndarray, pd.DataFrame]:
+
+    n_bus = get_bus_count()
+
+    x = repair_schedule(
+        x,
+        n_bus,
+    )
+
+    pv_bus, ev_bus, bess_bus = map(
+        int,
+        np.rint(x[:3]),
+    )
+
+    pv_mw = float(x[3])
+    bess_mw = float(x[4])
+    bess_mwh = float(x[5])
+
+    pv_q_pu = float(x[6])
+    bess_q_pu = float(x[7])
+
+    p_bess = x[8:32]
+
+    pv_prof, ev_prof, load_prof = (
+        stochastic_profiles(
+            scenario_seed,
+            ev_mode,
+        )
+    )
+
+    tariff = np.array(
+        [0.075] * 6
+        + [0.105] * 4
+        + [0.095] * 6
+        + [0.18] * 5
+        + [0.11] * 3
+    )
+
+    losses = []
+    vdev = []
+    inv_vsi = []
+    violations = []
+    grid_cost = []
+
+    hourly_rows = []
+
+    soc = SOC_INITIAL
+
+    capex = (
+        pv_mw * PV_COST_PER_MW
+        + bess_mw * BESS_POWER_COST_PER_MW
+        + bess_mwh * BESS_ENERGY_COST_PER_MWH
+    )
+
+    for h in range(24):
+
+        net = make_network()
+
+        scale_loads(
+            net,
+            float(load_prof[h]),
+        )
+
+        # PV active power
+        p_pv = float(
+            pv_mw * pv_prof[h]
+        )
+
+        qpv_lim = float(
+            np.sqrt(
+                max(
+                    0.0,
+                    pv_mw ** 2 - p_pv ** 2,
+                )
+            )
+        )
+
+        pv_idx = pp.create_sgen(
+            net,
+            bus=pv_bus,
+            p_mw=p_pv,
+            q_mvar=0.0,
+            name="PV smart inverter",
+        )
+
+        # EV charging and V2G
+        ev_p = float(ev_prof[h])
+
+        if ev_p >= 0:
+
+            pp.create_load(
+                net,
+                bus=ev_bus,
+                p_mw=ev_p,
+                q_mvar=0.05 * ev_p,
+                name="Stochastic EV charging",
+            )
+
+        else:
+
+            pp.create_sgen(
+                net,
+                bus=ev_bus,
+                p_mw=-ev_p,
+                q_mvar=0.0,
+                name="EV V2G export",
+            )
+
+        # BESS
+        soc_start = soc
+
+        p = float(p_bess[h])
+
+        bess_sgen_idx = None
+        bess_load_idx = None
+
+        if p >= 0:
+
+            soc -= (
+                p * DT_H
+                / (ETA_DIS * bess_mwh)
+            )
+
+            bess_sgen_idx = pp.create_sgen(
+                net,
+                bus=bess_bus,
+                p_mw=p,
+                q_mvar=0.0,
+                name="BESS discharge",
+            )
+
+        else:
+
+            soc += (
+                (-p) * ETA_CH
+                * DT_H / bess_mwh
+            )
+
+            bess_load_idx = pp.create_load(
+                net,
+                bus=bess_bus,
+                p_mw=-p,
+                q_mvar=0.0,
+                name="BESS charge",
+            )
+
+        qb_lim = float(
+            np.sqrt(
+                max(
+                    0.0,
+                    bess_mw ** 2 - p ** 2,
+                )
+            )
+        )
+
+        # First power flow
+        run_loadflow(net)
+
+        vpv = float(
+            net.res_bus.at[pv_bus, "vm_pu"]
+        )
+
+        vbess = float(
+            net.res_bus.at[bess_bus, "vm_pu"]
+        )
+
+        # Smart inverter Q support
+        q_pv = float(
+            np.clip(
+                pv_q_pu
+                + (1.0 - vpv) / 0.05,
+                -1.0,
+                1.0,
+            )
+            * qpv_lim
+        )
+
+        q_bess = float(
+            np.clip(
+                bess_q_pu
+                + (1.0 - vbess) / 0.05,
+                -1.0,
+                1.0,
+            )
+            * qb_lim
+        )
+
+        net.sgen.at[
+            pv_idx,
+            "q_mvar",
+        ] = q_pv
+
+        if abs(q_bess) > 1e-9:
+
+            if bess_sgen_idx is not None:
+
+                net.sgen.at[
+                    bess_sgen_idx,
+                    "q_mvar",
+                ] = q_bess
+
+            elif bess_load_idx is not None:
+
+                net.load.at[
+                    bess_load_idx,
+                    "q_mvar",
+                ] = -q_bess
+
+        if (
+            soc < SOC_MIN - 1e-6
+            or soc > SOC_MAX + 1e-6
+        ):
+
+            raise ValueError(
+                "SOC constraint violated after schedule repair."
+            )
+
+        # Second power flow after reactive support
+        run_loadflow(net)
+
+        v = net.res_bus.vm_pu.to_numpy()
+
+        loss_h = total_active_loss_mw(net)
+        vdev_h = voltage_deviation(net)
+        vsi_h = voltage_stability_index(net)
+
+        losses.append(loss_h)
+        vdev.append(vdev_h)
+
+        inv_vsi.append(
+            1.0 / max(float(vsi_h), 1e-6)
+        )
+
+        voltage_violation = float(
+            np.maximum(
+                0.0,
+                V_MIN - v,
+            ).sum()
+            + np.maximum(
+                0.0,
+                v - V_MAX,
+            ).sum()
+        )
+
+        line_loading = (
+            net.res_line.loading_percent.to_numpy(
+                dtype=float
+            )
+        )
+
+        if "max_loading_percent" in net.line:
+
+            line_limits = (
+                net.line.max_loading_percent.to_numpy(
+                    dtype=float
+                )
+            )
+
+        else:
+
+            line_limits = np.full(
+                len(line_loading),
+                100.0,
+            )
+
+        valid_lines = (
+            np.isfinite(line_loading)
+            & net.line.in_service.to_numpy(
+                dtype=bool
+            )
+        )
+
+        thermal_violation = float(
+            np.maximum(
+                0.0,
+                line_loading[valid_lines]
+                - line_limits[valid_lines],
+            ).sum()
+            / 100.0
+        )
+
+        violations.append(
+            voltage_violation
+            + thermal_violation
+        )
+
+        # Grid exchange
+        grid_exchange_mw = float(
+            net.res_ext_grid.p_mw.sum()
+        )
+
+        import_mw = max(
+            0.0,
+            grid_exchange_mw,
+        )
+
+        export_mw = max(
+            0.0,
+            -grid_exchange_mw,
+        )
+
+        grid_cost.append(
+            (
+                import_mw
+                - 0.50 * export_mw
+            )
+            * float(tariff[h])
+            * 1000.0
+        )
+
+        max_loading = (
+            float(
+                line_loading[valid_lines].max()
+            )
+            if np.any(valid_lines)
+            else float("nan")
+        )
+
+        hourly_rows.append({
+
+            "hour": h,
+            "load_scale": float(load_prof[h]),
+
+            "pv_bus_number": pv_bus + 1,
+            "evcs_bus_number": ev_bus + 1,
+            "bess_bus_number": bess_bus + 1,
+
+            "pv_p_mw": p_pv,
+            "pv_q_mvar": q_pv,
+
+            "ev_net_mw": ev_p,
+
+            "bess_p_mw": p,
+            "bess_q_mvar": q_bess,
+
+            "bess_soc_start_pu": soc_start,
+            "bess_soc_end_pu": soc,
+
+            "min_voltage_pu": float(v.min()),
+            "min_voltage_bus": int(
+                np.argmin(v)
+            ) + 1,
+
+            "max_voltage_pu": float(v.max()),
+
+            "active_losses_mw": loss_h,
+            "voltage_deviation_pu2": vdev_h,
+            "minimum_vsi": vsi_h,
+
+            "line_max_loading_percent": max_loading,
+        })
+
+    # Economic calculation
+    annual_om = (
+        ANNUAL_OM_FRACTION * capex
+    )
+
+    annual_grid_cost = (
+        float(np.sum(grid_cost)) * 365.0
+    )
+
+    replacement = 0.65 * (
+        bess_mw * BESS_POWER_COST_PER_MW
+        + bess_mwh * BESS_ENERGY_COST_PER_MWH
+    )
+
+    npv = (
+        capex
+        + sum(
+            (
+                annual_om + annual_grid_cost
+            )
+            / (1.0 + DISCOUNT_RATE) ** yr
+            for yr in range(
+                1,
+                PROJECT_LIFETIME_YEARS + 1,
+            )
+        )
+        + replacement
+        / (1.0 + DISCOUNT_RATE) ** 10
+    )
+
+    objectives = np.array([
+
+        float(np.mean(losses)),
+
+        float(
+            np.mean(vdev)
+            + 0.01 * np.mean(inv_vsi)
+            + 100.0 * np.mean(violations)
+        ),
+
+        float(npv),
+
+    ])
+
+    return objectives, pd.DataFrame(hourly_rows)
+
+
+def evaluate_stochastic_objectives(
+    x: np.ndarray,
+    scenario_seed: int,
+    ev_mode: str = "coordinated",
+    replicates: int = 3,
+) -> np.ndarray:
+
+    vals = [
+
+        evaluate_scenario_24h(
+            x,
+            scenario_seed + 7919 * k,
+            ev_mode,
+        )[0]
+
+        for k in range(replicates)
+
+    ]
+
+    return np.mean(
+        np.asarray(vals),
+        axis=0,
+    )
+
+
+# =============================================================================
+# 8. NSGA-II
+# =============================================================================
+
+def dominates(
+    a: np.ndarray,
+    b: np.ndarray,
+) -> bool:
+
+    return bool(
+        np.all(a <= b)
+        and np.any(a < b)
+    )
+
+
+def nondominated_sort(
+    F: np.ndarray,
+) -> list[list[int]]:
+
+    S = [
+        [] for _ in range(len(F))
+    ]
+
+    n = np.zeros(
+        len(F),
+        int,
+    )
+
+    fronts = [[]]
+
+    for p in range(len(F)):
+
+        for q in range(len(F)):
+
+            if p == q:
+                continue
+
+            if dominates(F[p], F[q]):
+
+                S[p].append(q)
+
+            elif dominates(F[q], F[p]):
+
+                n[p] += 1
+
+        if n[p] == 0:
+            fronts[0].append(p)
+
+    i = 0
+
+    while fronts[i]:
+
+        nxt = []
+
+        for p in fronts[i]:
+
+            for q in S[p]:
+
+                n[q] -= 1
+
+                if n[q] == 0:
+                    nxt.append(q)
+
+        i += 1
+        fronts.append(nxt)
+
+    return fronts[:-1]
+
+
+def crowding(
+    F: np.ndarray,
+    front: list[int],
+) -> np.ndarray:
+
+    d = np.zeros(len(front))
+
+    m = F.shape[1]
+
+    if len(front) <= 2:
+        return np.full(
+            len(front),
+            np.inf,
+        )
+
+    for j in range(m):
+
+        order = np.argsort(
+            F[front, j]
+        )
+
+        d[order[0]] = np.inf
+        d[order[-1]] = np.inf
+
+        lo = F[
+            front[order[0]],
+            j,
+        ]
+
+        hi = F[
+            front[order[-1]],
+            j,
+        ]
+
+        if hi - lo > 0:
+
+            for k in range(
+                1,
+                len(front) - 1,
+            ):
+
+                d[order[k]] += (
+                    F[
+                        front[order[k + 1]],
+                        j,
+                    ]
+                    - F[
+                        front[order[k - 1]],
+                        j,
+                    ]
+                ) / (hi - lo)
+
+    return d
+
+
+def run_nsga2(
+    seed: int,
+    population: int = 24,
+    generations: int = 30,
+    replicates: int = 3,
+) -> tuple[np.ndarray, np.ndarray]:
+
+    if population < 4:
+        raise ValueError(
+            "NSGA-II population must be at least 4."
+        )
+
+    if generations < 1:
+        raise ValueError(
+            "Generations must be at least 1."
+        )
+
+    if replicates < 1:
+        raise ValueError(
+            "Replicates must be at least 1."
+        )
+
+    rng = np.random.default_rng(seed)
+
+    n_bus = get_bus_count()
+
+    lo = LOW.copy()
+    hi = HIGH.copy()
+
+    hi[:3] = n_bus - 1
+
+    # Initial population
+    X = np.array([
+        repair_schedule(
+            rng.uniform(lo, hi),
+            n_bus,
+        )
+        for _ in range(population)
+    ])
+
+    F = np.array([
+        evaluate_stochastic_objectives(
+            x,
+            seed,
+            "coordinated",
+            replicates,
+        )
+        for x in X
+    ])
+
+    # Evolutionary iterations
+    for gen in range(generations):
+
+        rank = np.full(population, np.inf)
+        crowd_score = np.zeros(population)
+
+        fronts = nondominated_sort(F)
+
+        for front_rank, front in enumerate(fronts):
+
+            rank[front] = front_rank
+
+            crowd_values = crowding(F, front)
+
+            for local_i, member_i in enumerate(front):
+                crowd_score[member_i] = crowd_values[local_i]
+
+        def tournament() -> int:
+
+            i, j = rng.integers(
+                0,
+                population,
+                2,
+            )
+
+            if (
+                rank[i] < rank[j]
+                or (
+                    rank[i] == rank[j]
+                    and crowd_score[i] >= crowd_score[j]
+                )
+            ):
+                return int(i)
+
+            return int(j)
+
+        children = []
+
+        while len(children) < population:
+
+            a = tournament()
+            b = tournament()
+
+            alpha = rng.random(DIM)
+
+            child = (
+                alpha * X[a]
+                + (1 - alpha) * X[b]
+                + rng.normal(0, 0.08, DIM) * (hi - lo)
+            )
+
+            child = repair_schedule(child, n_bus)
+
+            children.append(child)
+
+        C = np.array(children)
+
+        CF = np.array([
+            evaluate_stochastic_objectives(
+                x,
+                seed,
+                "coordinated",
+                replicates,
+            )
+            for x in C
+        ])
+
+        # Combine parent and offspring populations
+        Z = np.vstack([X, C])
+        ZF = np.vstack([F, CF])
+
+        # Environmental selection
+        keep = []
+
+        for front in nondominated_sort(ZF):
+
+            if len(keep) + len(front) <= population:
+
+                keep.extend(front)
+
+            else:
+
+                cd = crowding(ZF, front)
+                order = np.argsort(-cd)
+
+                remaining = population - len(keep)
+
+                keep.extend(
+                    np.array(front)[order[:remaining]].tolist()
+                )
+
+                break
+
+        X = Z[keep]
+        F = ZF[keep]
+
+        # PRINT PROGRESS AFTER EVERY GENERATION
+        pareto_size = len(nondominated_sort(F)[0])
+
+        print(
+            f"[NSGA-II | IEEE {NETWORK_CASE}-Bus] "
+            f"Seed: {seed} | "
+            f"Generation: {gen + 1}/{generations} | "
+            f"Pareto Front Size: {pareto_size}",
+            flush=True,
+        )
+        
+
+    return X, F
+
+
+# =============================================================================
+# 9. TOPSIS
+# =============================================================================
+
+def topsis_select(
+    objectives: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> tuple[int, np.ndarray]:
+
+    F = np.asarray(
+        objectives,
+        dtype=float,
+    )
+
+    if F.ndim != 2 or len(F) == 0:
+
+        raise ValueError(
+            "TOPSIS requires a non-empty 2-D objective matrix."
+        )
+
+    denom = np.sqrt(
+        np.sum(F ** 2, axis=0)
+    )
+
+    R = F / np.where(
+        denom > 0,
+        denom,
+        1.0,
+    )
+
+    if weights is None:
+
+        weights = np.full(
+            F.shape[1],
+            1.0 / F.shape[1],
+        )
+
+    w = np.asarray(
+        weights,
+        dtype=float,
+    )
+
+    if np.any(w < 0) or np.sum(w) <= 0:
+        raise ValueError(
+            "TOPSIS weights must be non-negative and have a positive sum."
+        )
+
+    w = w / w.sum()
+
+    V = R * w
+
+    ideal_best = V.min(axis=0)
+    ideal_worst = V.max(axis=0)
+
+    d_best = np.sqrt(
+        np.sum(
+            (V - ideal_best) ** 2,
+            axis=1,
+        )
+    )
+
+    d_worst = np.sqrt(
+        np.sum(
+            (V - ideal_worst) ** 2,
+            axis=1,
+        )
+    )
+
+    closeness = (
+        d_worst
+        / np.maximum(
+            d_best + d_worst,
+            1e-15,
+        )
+    )
+
+    return (
+        int(np.argmax(closeness)),
+        closeness,
+    )
+
+
+# =============================================================================
+# 10. MULTI-SEED PARETO OPTIMIZATION
+# =============================================================================
+
+def run_pareto_and_topsis(
+    population: int,
+    generations: int,
+    replicates: int,
+    out_dir: Path,
+) -> dict:
+
+    print("=" * 72)
+    print(
+        "MULTI-SEED NSGA-II + TOPSIS"
+    )
+    print(
+        f"Network: IEEE {NETWORK_CASE}-Bus"
+    )
+    print(
+        f"Seeds: {SEEDS}"
+    )
+    print("=" * 72)
+
+    all_X = []
+    all_F = []
+
+    for seed in SEEDS:
+
+        print(
+            f"\nRunning NSGA-II with seed {seed}"
+        )
+
+        X, F = run_nsga2(
+            seed=seed,
+            population=population,
+            generations=generations,
+            replicates=replicates,
+        )
+
+        all_X.append(X)
+        all_F.append(F)
+
+    X_all = np.vstack(all_X)
+    F_all = np.vstack(all_F)
+
+    # Remove duplicate decision vectors
+    _, unique_indices = np.unique(
+        np.round(X_all, decimals=8),
+        axis=0,
+        return_index=True,
+    )
+
+    unique_indices = np.sort(
+        unique_indices
+    )
+
+    X_all = X_all[unique_indices]
+    F_all = F_all[unique_indices]
+
+    front_indices = nondominated_sort(
+        F_all
+    )[0]
+
+    X_pf = X_all[front_indices]
+    F_pf = F_all[front_indices]
+
+    best_idx, closeness = topsis_select(
+        F_pf
+    )
+
+    best_x = repair_schedule(
+        X_pf[best_idx],
+        get_bus_count(),
+    )
+
+    best_obj, best_hourly = evaluate_scenario_24h(
+        best_x,
+        scenario_seed=SEEDS[0],
+        ev_mode="coordinated",
+    )
+
+    records = []
+
+    for i, (sol, obj) in enumerate(
+        zip(X_pf, F_pf)
+    ):
+
+        r = repair_schedule(
+            sol,
+            get_bus_count(),
+        )
+
+        records.append({
+
+            "pareto_id": i,
+
+            "topsis_closeness": float(
+                closeness[i]
+            ),
+
+            "selected_topsis": bool(
+                i == best_idx
+            ),
+
+            "pv_bus": int(
+                np.rint(r[0])
+            ) + 1,
+
+            "ev_bus": int(
+                np.rint(r[1])
+            ) + 1,
+
+            "bess_bus": int(
+                np.rint(r[2])
+            ) + 1,
+
+            "pv_mw": float(r[3]),
+            "bess_mw": float(r[4]),
+            "bess_mwh": float(r[5]),
+
+            "mean_loss_mw": float(obj[0]),
+
+            "voltage_vsi_penalty_idx": float(
+                obj[1]
+            ),
+
+            "lifecycle_npv_usd": float(
+                obj[2]
+            ),
+
+        })
+
+    pareto_df = pd.DataFrame(
+        records
+    )
+
+    pareto_df.to_csv(
+        out_dir / "pareto_topsis_results.csv",
+        index=False,
+    )
+
+    best_hourly.to_csv(
+        out_dir / "topsis_best_24h.csv",
+        index=False,
+    )
+
+    return {
+        "best_x": best_x,
+        "best_obj": best_obj,
+        "pareto_df": pareto_df,
+        "hourly_df": best_hourly,
+    }
+
+
+# =============================================================================
+# 11. METAHEURISTIC FITNESS
+# =============================================================================
+
+def scalar_compromise_fitness(
+    x: np.ndarray,
+    seed: int,
+    replicates: int,
+) -> float:
+
+    f = evaluate_stochastic_objectives(
+        x,
+        seed,
+        "coordinated",
+        replicates,
+    )
+
+    return float(
+        f[0] / 0.30
+        + f[1] / 0.20
+        + f[2] / 2_500_000.0
+    )
+
+
+# =============================================================================
+# 12. PSO, GA, GWO, WOA AND APSO
+# =============================================================================
+
+def run_single_metaheuristic(
+    name: str,
+    seed: int,
+    population: int = 24,
+    generations: int = 30,
+    replicates: int = 3,
+) -> tuple[np.ndarray, float, list[float]]:
+
+    name = name.upper()
+
+    valid_names = {
+        "PSO",
+        "GA",
+        "GWO",
+        "WOA",
+        "APSO",
+    }
+
+    if name not in valid_names:
+        raise ValueError(
+            f"Unknown algorithm: {name}"
+        )
+
+    if population < 3:
+        raise ValueError(
+            "Population must be at least 3."
+        )
+
+    rng = np.random.default_rng(seed)
+
+    n_bus = get_bus_count()
+
+    lo = LOW.copy()
+    hi = HIGH.copy()
+
+    hi[:3] = n_bus - 1
+
+    X = np.array([
+
+        repair_schedule(
+            rng.uniform(lo, hi),
+            n_bus,
+        )
+
+        for _ in range(population)
+
+    ])
+
+    fit = np.array([
+
+        scalar_compromise_fitness(
+            x,
+            seed,
+            replicates,
+        )
+
+        for x in X
+
+    ])
+
+    best_hist = []
+
+    best_x = X[
+        int(np.argmin(fit))
+    ].copy()
+
+    best_score = float(
+        np.min(fit)
+    )
+
+    V = np.zeros_like(X)
+
+    P = X.copy()
+    PF = fit.copy()
+
+    for t in range(generations):
+
+        if name in ("PSO", "APSO"):
+
+            best = P[
+                np.argmin(PF)
+            ].copy()
+
+        else:
+
+            best = X[
+                np.argmin(fit)
+            ].copy()
+
+        new = X.copy()
+
+        if name in ("PSO", "APSO"):
+
+            r1 = rng.random(X.shape)
+            r2 = rng.random(X.shape)
+
+            if name == "PSO":
+
+                inertia = 0.72
+                c1 = 1.49
+                c2 = 1.49
+
+            else:
+
+                progress = (
+                    t / max(1, generations - 1)
+                )
+
+                inertia = (
+                    0.90 - 0.50 * progress
+                )
+
+                c1 = (
+                    2.5 - 1.5 * progress
+                )
+
+                c2 = (
+                    0.5 + 1.5 * progress
+                )
+
+            V = (
+                inertia * V
+                + c1 * r1 * (P - X)
+                + c2 * r2 * (best - X)
+            )
+
+            new = X + V
+
+        elif name == "GA":
+
+            for i in range(population):
+
+                a, b = rng.integers(
+                    population,
+                    size=2,
+                )
+
+                alpha = rng.random(DIM)
+
+                new[i] = (
+                    alpha * X[a]
+                    + (1 - alpha) * X[b]
+                    + rng.normal(
+                        0,
+                        0.05,
+                        DIM,
+                    ) * (hi - lo)
+                )
+
+        elif name == "GWO":
+
+            leaders = np.argsort(fit)[:3]
+
+            A = (
+                rng.uniform(
+                    -2,
+                    2,
+                    (3, DIM),
+                )
+                * (
+                    1 - t / max(1, generations)
+                )
+            )
+
+            C = rng.uniform(
+                0,
+                2,
+                (3, DIM),
+            )
+
+            candidates = []
+
+            for rank_idx, k in enumerate(leaders):
+
+                D = np.abs(
+                    C[rank_idx] * X[k] - X
+                )
+
+                candidates.append(
+                    X[k] - A[rank_idx] * D
+                )
+
+            new = np.mean(
+                candidates,
+                axis=0,
+            )
+
+        elif name == "WOA":
+
+            a_param = (
+                2 - 2 * t / max(1, generations)
+            )
+
+            for i in range(population):
+
+                r = rng.random()
+
+                A_val = (
+                    2 * a_param * r
+                    - a_param
+                )
+
+                C_val = 2 * r
+
+                if rng.random() < 0.5:
+
+                    if abs(A_val) < 1:
+
+                        new[i] = (
+                            best
+                            - A_val
+                            * np.abs(
+                                C_val * best - X[i]
+                            )
+                        )
+
+                    else:
+
+                        rand = X[
+                            rng.integers(population)
+                        ]
+
+                        new[i] = (
+                            rand
+                            - A_val
+                            * np.abs(
+                                C_val * rand - X[i]
+                            )
+                        )
+
+                else:
+
+                    l_param = rng.uniform(
+                        -1,
+                        1,
+                    )
+
+                    new[i] = (
+                        np.abs(best - X[i])
+                        * np.exp(l_param)
+                        * np.cos(
+                            2 * np.pi * l_param
+                        )
+                        + best
+                    )
+
+        X = np.array([
+
+            repair_schedule(
+                v,
+                n_bus,
+            )
+
+            for v in new
+
+        ])
+
+        fit = np.array([
+
+            scalar_compromise_fitness(
+                x,
+                seed,
+                replicates,
+            )
+
+            for x in X
+
+        ])
+
+        if name in ("PSO", "APSO"):
+
+            improved = fit < PF
+
+            P[improved] = X[improved]
+            PF[improved] = fit[improved]
+
+            pbest_i = int(
+                np.argmin(PF)
+            )
+
+            if float(PF[pbest_i]) < best_score:
+
+                best_score = float(
+                    PF[pbest_i]
+                )
+
+                best_x = P[
+                    pbest_i
+                ].copy()
+
+        current_i = int(
+            np.argmin(fit)
+        )
+
+        if float(fit[current_i]) < best_score:
+
+            best_score = float(
+                fit[current_i]
+            )
+
+            best_x = X[
+                current_i
+            ].copy()
+
+        best_hist.append(
+            best_score
+        )
+
+    return (
+        best_x,
+        best_score,
+        best_hist,
+    )
+
+
+# =============================================================================
+# 13. HOLM-BONFERRONI CORRECTION
+# =============================================================================
+
+def _holm_bonferroni_adjust(
+    p_values: list[float],
+) -> list[float]:
+
+    m = len(p_values)
+
+    adjusted = [
+        np.nan
+    ] * m
+
+    valid = [
+
+        (idx, p)
+
+        for idx, p in enumerate(p_values)
+
+        if np.isfinite(p)
+
+    ]
+
+    if not valid:
+        return adjusted
+
+    valid.sort(
+        key=lambda pair: pair[1]
+    )
+
+    running_max = 0.0
+
+    for rank_i, (orig_idx, p_val) in enumerate(valid):
+
+        factor = m - rank_i
+
+        adj = min(
+            1.0,
+            p_val * factor,
+        )
+
+        running_max = max(
+            running_max,
+            adj,
+        )
+
+        adjusted[orig_idx] = float(
+            running_max
+        )
+
+    return adjusted
+
+
+# =============================================================================
+# 14. BENCHMARK SUITE
+# =============================================================================
+
+def run_benchmark_suite(
+    trials: int,
+    population: int,
+    generations: int,
+    replicates: int,
+    out_dir: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+
+    names = [
+        "PSO",
+        "GA",
+        "GWO",
+        "WOA",
+        "APSO",
+    ]
+
+    rows = []
+
+    histories = {
+        n: []
+        for n in names
+    }
+
+    for trial in range(trials):
+
+        # First five trials use the original seeds.
+        # Additional trials use reproducible seed offsets.
+        seed = (
+            SEEDS[trial % len(SEEDS)]
+            + 1000 * (trial // len(SEEDS))
+        )
+
+        for name in names:
+
+            _, score, hist = run_single_metaheuristic(
+                name,
+                seed,
+                population,
+                generations,
+                replicates,
+            )
+
+            rows.append({
+
+                "algorithm": name,
+                "trial": trial + 1,
+                "seed": seed,
+                "best_score": score,
+
+            })
+
+            histories[name].append(
+                hist
+            )
+
+        print(
+            f"[Benchmark] "
+            f"Completed trial {trial + 1}/{trials}"
+        )
+
+    df = pd.DataFrame(rows)
+
+    df.to_csv(
+        out_dir / "benchmark_trials.csv",
+        index=False,
+    )
+
+    # Convergence data
+    conv_rows = []
+
+    for trial in range(trials):
+
+        for name in names:
+
+            for iteration, score in enumerate(
+                histories[name][trial],
+                start=1,
+            ):
+
+                conv_rows.append({
+
+                    "trial": trial + 1,
+                    "algorithm": name,
+                    "iteration": iteration,
+                    "best_score": score,
+
+                })
+
+    conv_df = pd.DataFrame(
+        conv_rows
+    )
+
+    conv_df.to_csv(
+        out_dir / "benchmark_convergence.csv",
+        index=False,
+    )
+
+    # Descriptive statistics
+    stats = (
+        df.groupby("algorithm")
+        .best_score
+        .agg([
+            "mean",
+            "std",
+            "median",
+            "min",
+            "max",
+        ])
+        .reset_index()
+    )
+
+    stats.to_csv(
+        out_dir / "benchmark_statistics.csv",
+        index=False,
+    )
+
+    # Convergence plot
+    plt.figure(figsize=(9, 5))
+
+    for name in names:
+
+        mean_curve = (
+            conv_df[
+                conv_df["algorithm"] == name
+            ]
+            .groupby("iteration")[
+                "best_score"
+            ]
+            .mean()
+        )
+
+        plt.plot(
+            mean_curve.index,
+            mean_curve.to_numpy(),
+            label=name,
+        )
+
+    plt.xlabel("Iteration")
+    plt.ylabel("Mean best normalized fitness")
+
+    plt.title(
+        f"Metaheuristic convergence comparison "
+        f"({NETWORK_CASE}-bus, {trials} trials)"
+    )
+
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+
+    plt.savefig(
+        out_dir / "benchmark_convergence.png",
+        dpi=200,
+    )
+
+    plt.close()
+
+    # Friedman test
+    groups = [
+
+        df[
+            df.algorithm == name
+        ].best_score.to_numpy()
+
+        for name in names
+
+    ]
+
+    try:
+
+        fried = friedmanchisquare(
+            *groups
+        )
+
+        fried_stat = float(
+            fried.statistic
+        )
+
+        fried_p = float(
+            fried.pvalue
+        )
+
+    except ValueError:
+
+        fried_stat = np.nan
+        fried_p = np.nan
+
+    # Wilcoxon tests
+    tests = []
+    raw_p = []
+
+    for name in names[1:]:
+
+        idx_other = names.index(name)
+
+        try:
+
+            w = wilcoxon(
+                groups[0],
+                groups[idx_other],
+                zero_method="wilcox",
+                alternative="two-sided",
+            )
+
+            w_stat = float(
+                w.statistic
+            )
+
+            w_p = float(
+                w.pvalue
+            )
+
+        except ValueError:
+
+            w_stat = np.nan
+            w_p = np.nan
+
+        raw_p.append(w_p)
+
+        tests.append({
+
+            "comparison": f"PSO vs {name}",
+
+            "wilcoxon_statistic": w_stat,
+
+            "p_value": w_p,
+
+            "median_diff_PSO_minus_other": float(
+                np.median(
+                    groups[0] - groups[idx_other]
+                )
+            ),
+
+            "friedman_statistic": fried_stat,
+
+            "friedman_p_value": fried_p,
+
+        })
+
+    # Holm-Bonferroni adjustment
+    adj_p = _holm_bonferroni_adjust(
+        raw_p
+    )
+
+    for item, p_adj in zip(tests, adj_p):
+
+        item["holm_bonferroni_p_value"] = p_adj
+
+        item["significant_alpha_0_05"] = bool(
+            np.isfinite(p_adj)
+            and p_adj < 0.05
+        )
+
+    tests_df = pd.DataFrame(
+        tests
+    )
+
+    tests_df.to_csv(
+        out_dir / "benchmark_statistical_tests.csv",
+        index=False,
+    )
+
+    return stats, tests_df
+
+
+# =============================================================================
+# 15. BASELINE LOADING SWEEP
+# =============================================================================
+
+def run_baseline_sweep(
+    out_dir: Path,
+) -> pd.DataFrame:
+
+    print("=" * 72)
+
+    print(
+        f"BASELINE IEEE {NETWORK_CASE}-BUS LOADING SWEEP"
+    )
+
+    print("=" * 72)
+
+    rows = []
+
+    for pct in (
+        100,
+        110,
+        120,
+        130,
+    ):
+
+        net = make_network()
+
+        scale_loads(
+            net,
+            pct / 100.0,
+        )
+
+        run_loadflow(net)
+
+        rows.append(
+            result_summary(
+                net,
+                f"{pct}% load",
+            )
+        )
+
+    df = pd.DataFrame(
+        rows
+    )
+
+    print(
+        df.to_string(index=False)
+    )
+
+    df.to_csv(
+        out_dir / "baseline_loading_sweep.csv",
+        index=False,
+    )
+
+    return df
+
+
+# =============================================================================
+# 16. COMMAND LINE ARGUMENTS
+# =============================================================================
+
+def parse_args() -> argparse.Namespace:
+
+    parser = argparse.ArgumentParser(
+
+        description=(
+            "Stochastic Multi-Objective "
+            "DER/EV/BESS Optimization"
+        )
+
+    )
+
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run a small smoke test.",
+    )
+
+    parser.add_argument(
+        "--network",
+        choices=["33", "69"],
+        default="33",
+        help="IEEE network selection.",
+    )
+
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=BENCHMARK_TRIALS,
+        help="Independent benchmark trials per algorithm.",
+    )
+
+    parser.add_argument(
+        "--pop",
+        type=int,
+        default=24,
+        help="Population size.",
+    )
+
+    parser.add_argument(
+        "--gen",
+        type=int,
+        default=30,
+        help="Number of generations.",
+    )
+
+    parser.add_argument(
+        "--replicates",
+        type=int,
+        default=3,
+        help="Stochastic scenario replicates.",
+    )
+
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Output directory.",
+    )
+
+    return parser.parse_args()
+
+
+# =============================================================================
+# 17. MAIN EXECUTION
+# =============================================================================
+
+def main() -> None:
+
+    global NETWORK_CASE
+
+    args = parse_args()
+
+    NETWORK_CASE = args.network
+
+    # Reset cached network after selecting network type
+    _cached_base_network.cache_clear()
+
+    out_dir = get_out_dir(
+        args.out_dir
+    )
+
+    if args.quick:
+
+        trials = 2
+        pop = 8
+        gen = 5
+        replicates = 1
+
+    else:
+
+        trials = args.trials
+        pop = args.pop
+        gen = args.gen
+        replicates = args.replicates
+
+    if trials < 1:
+        raise ValueError(
+            "Trials must be at least 1."
+        )
+
+    if pop < 4:
+        raise ValueError(
+            "Population must be at least 4."
+        )
+
+    if gen < 1:
+        raise ValueError(
+            "Generations must be at least 1."
+        )
+
+    if replicates < 1:
+        raise ValueError(
+            "Replicates must be at least 1."
+        )
+
+    print("=" * 72)
+    print("STOCHASTIC MULTI-OBJECTIVE OPTIMIZATION")
+    print(f"Network: IEEE {NETWORK_CASE}-Bus")
+    print(f"Original seeds: {SEEDS}")
+    print(f"Benchmark trials: {trials}")
+    print(f"Population: {pop}")
+    print(f"Generations: {gen}")
+    print(f"Replicates: {replicates}")
+    print("=" * 72)
+
+    # Step 1: Baseline
+    run_baseline_sweep(
+        out_dir
+    )
+
+    # Step 2: NSGA-II and TOPSIS
+    pareto_results = run_pareto_and_topsis(
+
+        population=pop,
+        generations=gen,
+        replicates=replicates,
+        out_dir=out_dir,
+
+    )
+
+    # Save selected solution
+    best_solution = repair_schedule(
+        pareto_results["best_x"],
+        get_bus_count(),
+    )
+
+    pd.DataFrame({
+
+        "decision_variable": [
+            f"x{i}" for i in range(DIM)
+        ],
+
+        "value": best_solution,
+
+    }).to_csv(
+        out_dir / "best_solution.csv",
+        index=False,
+    )
+
+    # Step 3: Metaheuristic benchmark
+    stats, tests = run_benchmark_suite(
+
+        trials=trials,
+        population=pop,
+        generations=gen,
+        replicates=replicates,
+        out_dir=out_dir,
+
+    )
+
+    print("\nBENCHMARK STATISTICS")
+    print(
+        stats.to_string(index=False)
+    )
+
+    print("\nSTATISTICAL TEST RESULTS")
+    print(
+        tests.to_string(index=False)
+    )
+
+    print("\nOPTIMIZATION COMPLETED")
+
+    print(
+        f"All results saved in: {out_dir}"
+    )
+
+
+if __name__ == "__main__":
+    main()
